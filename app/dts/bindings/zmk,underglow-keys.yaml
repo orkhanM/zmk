@@ -1,0 +1,24 @@
+# Copyright (c) 2026 The ZMK Contributors
+# SPDX-License-Identifier: MIT
+
+description: |
+  The key under each underglow LED of this half, for the key-press underglow effects.
+  Both arrays are indexed by LED number on this half's strip and must be as long as the strip.
+
+compatible: "zmk,underglow-keys"
+
+properties:
+  positions:
+    type: array
+    required: true
+    description: Key position (keymap index) under each LED.
+  columns:
+    type: array
+    required: true
+    description: |
+      Left-to-right column of each LED across the whole keyboard, counting from 0 at the
+      far left. Used to sweep animations across both halves.
+  column-count:
+    type: int
+    required: true
+    description: Number of columns across the whole keyboard, both halves together.
