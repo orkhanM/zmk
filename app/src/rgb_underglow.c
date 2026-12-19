@@ -8,6 +8,7 @@
 #include <zephyr/init.h>
 #include <zephyr/kernel.h>
 #include <zephyr/settings/settings.h>
+#include <zephyr/random/random.h>
 
 #include <math.h>
 #include <stdlib.h>
@@ -29,6 +30,7 @@
 #include <zmk/activity.h>
 #include <zmk/event_manager.h>
 #include <zmk/events/activity_state_changed.h>
+#include <zmk/events/position_state_changed.h>
 #include <zmk/events/usb_conn_state_changed.h>
 #include <zmk/workqueue.h>
 
@@ -47,6 +49,10 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define STRIP_CHOSEN DT_CHOSEN(zmk_underglow)
 #define STRIP_NUM_PIXELS DT_PROP(STRIP_CHOSEN, chain_length)
 
+// Key-press effects need to know which key sits over each LED (zmk,underglow-keys).
+#define UNDERGLOW_KEYS_NODE DT_INST(0, zmk_underglow_keys)
+#define UNDERGLOW_KEYS_ENABLED DT_HAS_COMPAT_STATUS_OKAY(zmk_underglow_keys)
+
 #define HUE_MAX 360
 #define SAT_MAX 100
 #define BRT_MAX 100
@@ -59,6 +65,10 @@ enum rgb_underglow_effect {
     UNDERGLOW_EFFECT_BREATHE,
     UNDERGLOW_EFFECT_SPECTRUM,
     UNDERGLOW_EFFECT_SWIRL,
+#if UNDERGLOW_KEYS_ENABLED
+    UNDERGLOW_EFFECT_PRESS_SOLID,  // pressed keys light in the underglow colour
+    UNDERGLOW_EFFECT_PRESS_RANDOM, // pressed keys light in a random colour
+#endif
     UNDERGLOW_EFFECT_NUMBER // Used to track number of underglow effects
 };
 
@@ -81,7 +91,19 @@ static struct rgb_underglow_state state;
 
 #if IS_ENABLED(CONFIG_ZMK_RGB_UNDERGLOW_EXT_POWER)
 static const struct device *const ext_power = DEVICE_DT_GET(DT_INST(0, zmk_ext_power_generic));
+// How long the LED rail needs after power-on before the strip takes data.
+#define STRIP_POWER_UP_MS DT_PROP_OR(DT_INST(0, zmk_ext_power_generic), init_delay_ms, 0)
+#else
+#define STRIP_POWER_UP_MS 0
 #endif
+
+// True while a key-press effect has nothing lit and the LED rail is switched off to save power.
+static bool strip_idle;
+// When the LED rail was last switched back on after being idle.
+static int64_t strip_woke_at;
+// Whether the tick has set the LED rail at least once since boot. The rail's saved on/off state
+// can be stale, if the keyboard restarted before the last change was saved.
+static bool strip_power_set;
 
 void zmk_rgb_set_ext_power(void);
 
@@ -189,6 +211,156 @@ static void zmk_rgb_underglow_effect_swirl(void) {
     state.animation_step += state.animation_speed * 2;
     state.animation_step = state.animation_step % HUE_MAX;
 }
+
+#if UNDERGLOW_KEYS_ENABLED
+// Key-press effects. Each half lights the LEDs under its own keys: a pressed key lights fully,
+// stays lit while held, then fades out after release. Switching into an effect plays an intro:
+// Press solid lights every key at once and fades; Press random sweeps a rainbow left to right
+// across both halves and fades. While nothing is lit for a while the LED rail is switched off.
+
+BUILD_ASSERT(DT_PROP_LEN(UNDERGLOW_KEYS_NODE, positions) == STRIP_NUM_PIXELS,
+             "ERROR: underglow-keys positions must list one key per LED");
+BUILD_ASSERT(DT_PROP_LEN(UNDERGLOW_KEYS_NODE, columns) == STRIP_NUM_PIXELS,
+             "ERROR: underglow-keys columns must list one column per LED");
+
+#define KEY_COLUMN_COUNT DT_PROP(UNDERGLOW_KEYS_NODE, column_count)
+// How long the Press random intro takes to sweep from the first column to the last.
+#define KEY_INTRO_SWEEP_MS 1000
+// Rainbow hues of the sweep: red in the first column to violet in the last.
+#define KEY_INTRO_HUE_SPAN 270
+// The LED rail is switched off this long after the last glow has faded.
+#define KEY_STRIP_OFF_AFTER_MS 10000
+
+static const uint8_t key_positions[] = DT_PROP(UNDERGLOW_KEYS_NODE, positions);
+static const uint8_t key_columns[] = DT_PROP(UNDERGLOW_KEYS_NODE, columns);
+
+// Fade after release by animation speed 1..5 (RGB_SPD slower, RGB_SPI faster); 1 s at the
+// default speed of 3.
+static const uint16_t key_fade_ms[] = {3000, 2000, 1000, 600, 300};
+
+struct key_glow {
+    bool held;
+    uint16_t hue;        // used by Press random
+    int64_t lit_at;      // when the LED lights; in the future while the intro sweep reaches it
+    int64_t released_at; // when the fade starts
+};
+
+// Written by the key listener and the intros, read by the tick on another thread.
+static struct key_glow key_glows[STRIP_NUM_PIXELS];
+static struct k_spinlock key_glows_lock;
+
+static bool zmk_rgb_underglow_is_press_effect(uint8_t effect) {
+    return effect == UNDERGLOW_EFFECT_PRESS_SOLID || effect == UNDERGLOW_EFFECT_PRESS_RANDOM;
+}
+
+static int64_t zmk_rgb_underglow_key_fade_ms(void) {
+    return key_fade_ms[CLAMP(state.animation_speed, 1, ARRAY_SIZE(key_fade_ms)) - 1];
+}
+
+// Draws the key-press effect into pixels. Returns true when nothing has been lit for
+// KEY_STRIP_OFF_AFTER_MS, so the LED rail can be switched off.
+static bool zmk_rgb_underglow_effect_press(void) {
+    static struct key_glow glows[STRIP_NUM_PIXELS];
+
+    // Copy under the lock, then draw without holding it.
+    k_spinlock_key_t key = k_spin_lock(&key_glows_lock);
+    memcpy(glows, key_glows, sizeof(glows));
+    k_spin_unlock(&key_glows_lock, key);
+
+    int64_t now = k_uptime_get();
+    int64_t fade_ms = zmk_rgb_underglow_key_fade_ms();
+    bool random = state.current_effect == UNDERGLOW_EFFECT_PRESS_RANDOM;
+    struct zmk_led_hsb peak = hsb_scale_min_max(state.color);
+    bool idle = true;
+
+    for (int i = 0; i < STRIP_NUM_PIXELS; i++) {
+        const struct key_glow *glow = &glows[i];
+        int64_t remaining_ms = 0;
+
+        if (now >= glow->lit_at) {
+            if (glow->held || now < glow->released_at) {
+                remaining_ms = fade_ms;
+            } else {
+                remaining_ms = MAX(fade_ms - (now - glow->released_at), 0);
+            }
+        }
+
+        struct zmk_led_hsb hsb = peak;
+        if (random) {
+            hsb.h = glow->hue;
+            hsb.s = SAT_MAX;
+        }
+        // Quadratic fade, which looks even to the eye.
+        hsb.b = peak.b * remaining_ms * remaining_ms / (fade_ms * fade_ms);
+        pixels[i] = hsb_to_rgb(hsb);
+
+        int64_t dark_at = MAX(glow->lit_at, glow->released_at) + fade_ms;
+        if (glow->held || now < dark_at + KEY_STRIP_OFF_AFTER_MS) {
+            idle = false;
+        }
+    }
+
+    return idle;
+}
+
+// Plays the current key-press effect's intro, if it is one.
+static void zmk_rgb_underglow_press_intro(void) {
+    if (!zmk_rgb_underglow_is_press_effect(state.current_effect)) {
+        return;
+    }
+
+    int64_t now = k_uptime_get();
+    bool sweep = state.current_effect == UNDERGLOW_EFFECT_PRESS_RANDOM;
+
+    k_spinlock_key_t key = k_spin_lock(&key_glows_lock);
+    for (int i = 0; i < STRIP_NUM_PIXELS; i++) {
+        struct key_glow *glow = &key_glows[i];
+        int64_t lit_at = now;
+
+        if (sweep) {
+            lit_at += key_columns[i] * KEY_INTRO_SWEEP_MS / (KEY_COLUMN_COUNT - 1);
+            glow->hue = key_columns[i] * KEY_INTRO_HUE_SPAN / (KEY_COLUMN_COUNT - 1);
+        }
+        glow->lit_at = lit_at;
+        glow->released_at = lit_at;
+    }
+    k_spin_unlock(&key_glows_lock, key);
+}
+
+static int rgb_underglow_key_listener(const zmk_event_t *eh) {
+    const struct zmk_position_state_changed *ev = as_zmk_position_state_changed(eh);
+
+    // Only this half's own keys: the central also hears the peripheral's.
+    if (ev == NULL || ev->source != ZMK_POSITION_STATE_CHANGE_SOURCE_LOCAL) {
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+
+    for (int i = 0; i < STRIP_NUM_PIXELS; i++) {
+        if (key_positions[i] != ev->position) {
+            continue;
+        }
+
+        k_spinlock_key_t key = k_spin_lock(&key_glows_lock);
+        struct key_glow *glow = &key_glows[i];
+        if (ev->state) {
+            glow->hue = sys_rand32_get() % HUE_MAX;
+            glow->lit_at = ev->timestamp;
+        } else {
+            glow->released_at = ev->timestamp;
+        }
+        glow->held = ev->state;
+        k_spin_unlock(&key_glows_lock, key);
+        break;
+    }
+
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(rgb_underglow_keys, rgb_underglow_key_listener);
+ZMK_SUBSCRIPTION(rgb_underglow_keys, zmk_position_state_changed);
+#else
+static void zmk_rgb_underglow_press_intro(void) {}
+#endif // UNDERGLOW_KEYS_ENABLED
 
 static int zmk_led_generate_status(void);
 
@@ -420,6 +592,8 @@ static int zmk_led_generate_status(void) {
 #endif // underglow_indicators exists
 
 static void zmk_rgb_underglow_tick(struct k_work *work) {
+    bool idle = false;
+
     switch (state.current_effect) {
     case UNDERGLOW_EFFECT_SOLID:
         zmk_rgb_underglow_effect_solid();
@@ -433,6 +607,26 @@ static void zmk_rgb_underglow_tick(struct k_work *work) {
     case UNDERGLOW_EFFECT_SWIRL:
         zmk_rgb_underglow_effect_swirl();
         break;
+#if UNDERGLOW_KEYS_ENABLED
+    case UNDERGLOW_EFFECT_PRESS_SOLID:
+    case UNDERGLOW_EFFECT_PRESS_RANDOM:
+        idle = zmk_rgb_underglow_effect_press();
+        break;
+#endif
+    }
+
+    if (idle != strip_idle || !strip_power_set) {
+        strip_power_set = true;
+        strip_idle = idle;
+        if (!idle) {
+            strip_woke_at = k_uptime_get();
+        }
+        zmk_rgb_set_ext_power();
+    }
+
+    // Nothing to show while idle, and the strip can't take data until its rail has powered up.
+    if (idle || k_uptime_get() - strip_woke_at < STRIP_POWER_UP_MS) {
+        return;
     }
 
     zmk_led_write_pixels();
@@ -462,6 +656,11 @@ static int rgb_settings_set(const char *name, size_t len, settings_read_cb read_
 
         rc = read_cb(cb_arg, &state, sizeof(state));
         if (rc >= 0) {
+            // A firmware with more effects may have saved one this build doesn't have.
+            if (state.current_effect >= UNDERGLOW_EFFECT_NUMBER) {
+                state.current_effect = CONFIG_ZMK_RGB_UNDERGLOW_EFF_START;
+            }
+
             if (state.on) {
                 k_timer_start(&underglow_tick, K_NO_WAIT, K_MSEC(50));
             }
@@ -510,6 +709,14 @@ static int zmk_rgb_underglow_init(void) {
     k_work_init_delayable(&underglow_save_work, zmk_rgb_underglow_save_state_work);
 #endif
 
+#if UNDERGLOW_KEYS_ENABLED
+    // Long enough ago that no key is lit or fading at boot.
+    for (int i = 0; i < STRIP_NUM_PIXELS; i++) {
+        key_glows[i].lit_at = INT64_MIN / 2;
+        key_glows[i].released_at = INT64_MIN / 2;
+    }
+#endif
+
 #if IS_ENABLED(CONFIG_ZMK_RGB_UNDERGLOW_AUTO_OFF_USB)
     state.on = zmk_usb_is_powered();
 #endif
@@ -547,7 +754,7 @@ void zmk_rgb_set_ext_power(void) {
         LOG_ERR("Unable to examine EXT_POWER: %d", c_power);
         c_power = 0;
     }
-    int desired_state = state.on || state.status_active;
+    int desired_state = (state.on && !strip_idle) || state.status_active;
 
 #if IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING)
     // force power off, when battery low (<10%)
@@ -622,6 +829,7 @@ int zmk_rgb_underglow_select_effect(int effect) {
 
     state.current_effect = effect;
     state.animation_step = 0;
+    zmk_rgb_underglow_press_intro();
 
     return zmk_rgb_underglow_save_state();
 }
@@ -631,7 +839,14 @@ int zmk_rgb_underglow_cycle_effect(int direction) {
 }
 
 int zmk_rgb_underglow_toggle(void) {
-    return state.on ? zmk_rgb_underglow_off() : zmk_rgb_underglow_on();
+    if (state.on) {
+        return zmk_rgb_underglow_off();
+    }
+
+    int rc = zmk_rgb_underglow_on();
+    // Here rather than in zmk_rgb_underglow_on, which also runs on wake from idle.
+    zmk_rgb_underglow_press_intro();
+    return rc;
 }
 
 static void zmk_led_write_pixels_work(struct k_work *work);
